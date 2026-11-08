@@ -50,6 +50,11 @@ DEFAULT_TIMEOUT = 30.0
 PAUSE_RANGE = (0.8, 1.5)   # 请求间隔，压低频率触发
 ANTISPIDER_BACKOFF = 4.0   # 9010 拦截后的退避基数（突发限流几秒就自愈）
 
+# stucoursemiddle 是 9010 的唯一触发点（workEnc 唯一来源）。
+# 连续打它会触发限流 → 课程级最小间隔 + workEnc 会话内缓存。
+STUMIDDLE_MIN_INTERVAL = 4.0   # 同一课程页两次请求的最小间隔（秒）
+STUMIDDLE_BATCH_PAUSE = 3.0    # 批量扫描时课与课之间的额外间隔
+
 
 class AntiSpiderRequired(RuntimeError):
     """命中 9010 反爬拦截：必须人工在浏览器过验证码，程序不代过。"""
@@ -60,6 +65,32 @@ class AntiSpiderRequired(RuntimeError):
         if detail:
             msg += f"\n详情：{detail}"
         super().__init__(msg)
+
+
+class WorkEncCache:
+    """会话内缓存 workEnc/openc/enc，避免反复打 stucoursemiddle。
+
+    stucoursemiddle 是 9010 的唯一触发点，但 workEnc 在同一 session 内
+    对同一课程是稳定的。批量扫作业时只打一次课程页，后续复用缓存值。
+    """
+
+    def __init__(self):
+        self._cache: dict[tuple, dict] = {}
+
+    def get(self, course: dict) -> dict | None:
+        key = (course["courseid"], course["clazzid"])
+        return self._cache.get(key)
+
+    def put(self, course: dict, page_html: str) -> dict:
+        key = (course["courseid"], course["clazzid"])
+        vals = {
+            "workEnc": hidden_value(page_html, "workEnc"),
+            "openc": hidden_value(page_html, "openc"),
+            "enc": hidden_value(page_html, "enc"),
+            "page_html": page_html,
+        }
+        self._cache[key] = vals
+        return vals
 
 
 class LoginRequired(RuntimeError):
@@ -94,7 +125,7 @@ def pause(low: float | None = None, high: float | None = None) -> None:
 
 
 def request_with_retry(client, method: str, url: str, *, retries: int = 2,
-                       antispider_retries: int = 2, backoff: float = 1.0,
+                       antispider_retries: int = 3, backoff: float = 1.0,
                        **kw) -> requests.Response:
     """统一出口：网络错误/5xx 退避重试，9010 拦截先退避再认定。
 
@@ -102,11 +133,15 @@ def request_with_retry(client, method: str, url: str, *, retries: int = 2,
     风控盯上（一直拦，只能人工过验证码）。所以拦截先按 antispider_retries 退避
     重试，连续被拦才抛 AntiSpiderRequired——一次 202 就报错会满屏假警报。
 
+    退避阶梯：4s → 15s → 45s（突发限流通常 10-30 秒自愈，长尾到 2 分钟）。
+
     走 client.get/post 而不是 client.session，是为了复用它的「登录态失效自动
     重登录一次」；重试只覆盖网络层与 5xx，业务层 4xx 原样返回给调用方判断。
     """
     kw.setdefault("timeout", DEFAULT_TIMEOUT)
     fn = client.get if method.upper() == "GET" else client.post
+    # 9010 退避阶梯：越长越能熬过去
+    spider_backoffs = [4.0, 15.0, 45.0]
     last: Exception | None = None
     blocked = 0
     attempt = 0
@@ -121,8 +156,11 @@ def request_with_retry(client, method: str, url: str, *, retries: int = 2,
                 if blocked > antispider_retries:
                     raise AntiSpiderRequired(
                         f"{method.upper()} {url} → {resp.status_code}"
-                        f"（退避重试 {antispider_retries} 次仍被拦）")
-                time.sleep(ANTISPIDER_BACKOFF * blocked)
+                        f"（退避重试 {antispider_retries} 次仍被拦，累计 {blocked} 次）")
+                wait = spider_backoffs[min(blocked - 1, len(spider_backoffs) - 1)]
+                if _log := getattr(request_with_retry, '_log', None):
+                    _log(f"9010 拦截（第 {blocked} 次），退避 {wait:.0f}s…")
+                time.sleep(wait)
                 continue
             if resp.status_code < 500:
                 return resp
@@ -134,11 +172,13 @@ def request_with_retry(client, method: str, url: str, *, retries: int = 2,
 
 
 class XxtSession:
-    """ChaoxingClient 的薄包装：登录检查 + 统一请求 + 页面抓取。"""
+    """ChaoxingClient 的薄包装：登录检查 + 统一请求 + 页面抓取 + 9010 限流管理。"""
 
     def __init__(self, client=None, timeout: float = DEFAULT_TIMEOUT):
         self.client = client or ChaoxingClient()
         self.timeout = timeout
+        self._workenc_cache = WorkEncCache()
+        self._last_stumiddle = 0.0  # 上次打 stucoursemiddle 的时间戳
 
     # ---------------- 登录 ----------------
 
@@ -169,17 +209,89 @@ class XxtSession:
     # ---------------- 导航 ----------------
 
     def course_page(self, course: dict) -> str:
-        """课程中间页（带 9010 识别）。
+        """课程中间页（带 9010 识别 + 课程级限流 + workEnc 缓存）。
+
+        stucoursemiddle 是 9010 的唯一触发点（workEnc 唯一来源）。
+        同一课程会话内缓存 workEnc，不同课程间强制最小间隔，压住触发率。
 
         xxt 的 fetch_homework 内部用自己的请求路径，反爬提示页会被它当成
         「缺 workEnc」报出来；要分清“作业功能未开放”和“被反爬拦了”，
         就得走本模块这条会抛 AntiSpiderRequired 的路。
         """
+        # 缓存命中直接返回缓存的页面 HTML
+        cached = self._workenc_cache.get(course)
+        if cached and cached.get("workEnc") and cached.get("page_html"):
+            return cached["page_html"]
+
+        # 课程级限流：距上次 stucoursemiddle 不足最小间隔就等
+        now = time.time()
+        elapsed = now - self._last_stumiddle
+        if elapsed < STUMIDDLE_MIN_INTERVAL:
+            wait = STUMIDDLE_MIN_INTERVAL - elapsed
+            if _log := getattr(self, '_log', None):
+                _log(f"stucoursemiddle 限流：距上次 {elapsed:.0f}s，等 {wait:.0f}s")
+            time.sleep(wait + random.uniform(0.5, 2.0))
+        self._last_stumiddle = time.time()
+
         resp = self.get(URL_STUMIDDLE, params={
             "courseid": course["courseid"], "clazzid": course["clazzid"],
             "cpi": course["cpi"], "ismooc2": 1, "v": 2},
             headers={"Referer": "https://mooc1.chaoxing.com/visit/interaction"})
+        # 缓存 workEnc + 页面 HTML 供后续复用
+        self._workenc_cache.put(course, resp.text)
         return resp.text
+
+    def fetch_homework_cached(self, course: dict) -> dict:
+        """作业列表：优先用缓存的 workEnc 调 work/list，不走 stucoursemiddle。
+
+        xxt 的 fetch_homework 每次都要先打 stucoursemiddle 拿 workEnc——
+        这是 9010 的唯一触发源。本方法把 workEnc 缓存复用，批量扫课时
+        每门课只打一次 stucoursemiddle，后续直接调 work/list。
+        """
+        import re
+        from urllib.parse import unquote
+
+        key = (course["courseid"], course["clazzid"])
+        now = time.time()
+        cached = getattr(self, '_hw_result_cache', {})
+        if not hasattr(self, '_hw_result_cache'):
+            self._hw_result_cache = {}
+        result_cached = self._hw_result_cache.get(key)
+        if result_cached and now - result_cached[0] < 120:
+            return result_cached[1]
+
+        # 拿 workEnc（缓存优先，miss 才打 stucoursemiddle）
+        enc_vals = self._workenc_cache.get(course)
+        if not enc_vals or not enc_vals.get("workEnc"):
+            page_html = self.course_page(course)  # 内部已做限流+缓存
+            enc_vals = self._workenc_cache.get(course) or {}
+            if not enc_vals.get("workEnc"):
+                raise RuntimeError(
+                    "课程页未生成作业签名（workEnc），可能未开放作业功能；"
+                    "同名多班时可加 --clazzid 指定另一班（CLI），"
+                    "或换更完整的课名重试")
+
+        r = self.get("https://mooc1.chaoxing.com/mooc2/work/list", params={
+            "courseId": course["courseid"], "classId": course["clazzid"],
+            "cpi": course["cpi"],
+            "ut": "s", "openc": enc_vals["openc"], "enc": enc_vals["workEnc"],
+            "t": int(time.time() * 1000), "stuenc": enc_vals["enc"],
+            "isdisplaytable": 2})
+        html = r.text
+        if "没有此页面访问权限" in html:
+            raise RuntimeError("作业页签名校验失败（动态 enc），请稍后重试")
+        m_prog = re.search(r"<span>(\d+)/(\d+)</span>\s*</div>\s*</div>", html)
+        items = re.findall(
+            r'<li onclick="goTask\(this\);" data="([^"]+)"[\s\S]*?'
+            r'<p class="overHidden2 fl">([^<]+)</p>[\s\S]*?<p class="status fl">([^<]*)</p>', html)
+        result = {
+            "progress": (int(m_prog.group(1)), int(m_prog.group(2))) if m_prog else None,
+            "items": [{"index": i + 1, "title": t.strip(), "status": s.strip(),
+                       "url": unquote(u)}
+                      for i, (u, t, s) in enumerate(items)],
+        }
+        self._hw_result_cache[key] = (now, result)
+        return result
 
     def open_work(self, work_url: str) -> tuple[str, str]:
         """作业列表里的 task 链接 → (作答页 URL, HTML)。

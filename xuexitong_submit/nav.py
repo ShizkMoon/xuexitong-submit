@@ -14,6 +14,7 @@ from .session import (AntiSpiderRequired, XxtSession, hidden_value, pause)
 
 def session_for(args) -> XxtSession:
     sess = XxtSession(timeout=getattr(args, "timeout", 30.0))
+    sess._log = LOG.debug  # 9010 退避/限流等内部日志走 LOG.debug
     LOG.debug(f"凭据目录：{sess.client.config_dir}")
     LOG.debug(f"登录态：{sess.ensure_login()}")
     return sess
@@ -42,11 +43,12 @@ def course_page_ok(sess: XxtSession, course: dict) -> bool:
 
 
 def work_items(sess: XxtSession, course: dict) -> list[dict]:
-    """作业列表。失败时先分辨是反爬还是真的没开放，正常就退避重试（列表页也会抖）。"""
+    """作业列表。走 fetch_homework_cached（workEnc 会话缓存，减少 stucoursemiddle 触发）。
+    失败时先分辨是反爬还是真的没开放，正常就退避重试。"""
     last: RuntimeError | None = None
     for attempt in range(3):
         try:
-            return sess.client.fetch_homework(course, refresh=attempt > 0)["items"]
+            return sess.fetch_homework_cached(course)["items"]
         except RuntimeError as exc:
             last = exc
             LOG.debug(f"作业列表拉取失败（第 {attempt + 1} 次）：{exc}")

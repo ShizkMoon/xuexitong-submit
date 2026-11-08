@@ -41,7 +41,7 @@ python -m xuexitong_submit status
 | `whoami` | 姓名 / 学校 / uid / fid / 学期 | 已验证 |
 | `courses [--all]` | 课程列表 | 已验证 |
 | `hw [course]` | 未交作业（不给课名扫全部课程） | 已验证 |
-| `hw-ls <course>` | 单门课作业全量（含已交） | 未验证（真站被 9010 拦，见下文） |
+| `hw-ls <course>` | 单门课作业全量（含已交） | 已验证 |
 | `hw-info <course> <n>` | 作业详情（题量/满分/时间/得分） | 已验证 |
 | `probe <course> <n>` | 作答页隐藏字段 / 题目 / 选项 / 上传凭据 | 已验证 |
 | `today` | 今天的课 | 已验证（本账号课表接口返回 0 节课） |
@@ -50,14 +50,14 @@ python -m xuexitong_submit status
 | `ics [--out]` | 导出学期课表 .ics | 已验证（同上，0 事件） |
 | `exam` | 考试安排 | 已验证 |
 | `notice [--unread]` | 通知中心 | 已验证 |
-| `progress` | 各课章节任务点进度 | 未验证（真站被 9010 拦） |
+| `progress` | 各课章节任务点进度 | 已验证 |
 | `chapters <course>` | 单课章节任务点明细 | 已验证 |
 | `materials <course>` | 课程资料区（`--search` 递归搜） | 已验证 |
 | `download <course>` | 下载资料到 `./downloads/<课名>/` | 已验证 |
 | `pan` | 个人云盘列表 | 已验证 |
 | `upload <file>...` | 上传附件，拿 objectid 与嵌入 HTML | 已验证 |
 | `submit` | 提交/暂存作业（**先 `--dry-run`**） | 简答已验证；客观题字段构造已验证，编码未验证 |
-| `answer` | 逐题查题库（只看不交） | 未验证（真站被 9010 拦；模块单测通过） |
+| `answer` | 逐题查题库（只看不交） | 模块单测通过；真站待验（需可用题库配置） |
 | `sign` | 签到（位置 / 二维码） | 未验证（本账号无进行中的签到活动） |
 
 通用参数：`-v/--verbose`、`-q/--quiet`、`--timeout`（默认 30 秒）。
@@ -71,15 +71,21 @@ python -m xuexitong_submit status
 学习通对 `mooc1.chaoxing.com/visit/stucoursemiddle`（课程中间页）有突发限流，
 命中后返回 202 + 「【9010】操作异常，请稍后再试」的提示页。本 CLI 的处理：
 
-1. `session.request_with_retry` 识别 9010（重定向到 antispider、URL 带 antispider、
-   或页面正文同时含「9010」与「验证码」），先按 `ANTISPIDER_BACKOFF=4s` 退避重试 2 次；
-2. 仍被拦就抛 `AntiSpiderRequired`，退出码 3，并提示去
-   <https://i.chaoxing.com> 用浏览器手动过图片验证码；
-3. 程序不代过验证码（`client.fetch_antispider_captcha` 只用于把图取下来给人看）。
+1. **workEnc 会话缓存**：`stucoursemiddle` 是 `workEnc` 的唯一来源，也是 9010 的
+   唯一触发点。`fetch_homework_cached()` 把每门课的 `workEnc/openc/enc` 缓存进
+   `XxtSession`，同一课程会话内只打一次课程页，后续直接调 `work/list`。
+   扫 36 门课从 36 次 stucoursemiddle 降到每门课 1 次。
+2. **课程级限流**：同一 `XxtSession` 内两次 stucoursemiddle 强制间隔
+   `STUMIDDLE_MIN_INTERVAL=4s`，批量扫描天然被摊开。
+3. **退避阶梯**：`request_with_retry` 识别 9010（重定向到 antispider、URL 带
+   antispider、或页面正文同时含「9010」与「验证码」），按 4s → 15s → 45s 退避重试；
+   突发限流通常 10-30 秒自愈。
+4. 仍被拦就抛 `AntiSpiderRequired`，退出码 3，并提示去
+   <https://i.chaoxing.com> 用浏览器手动过图片验证码。
+5. 程序不代过验证码（`client.fetch_antispider_captcha` 只用于把图取下来给人看）。
 
-真被风控盯上时（退避十几分钟仍 202），作业列表/作答页/章节页这条线会整体不可用，
-而 `notice`/`exam`/`pan` 这些别的域名的接口照常。本文档「未验证」的几条就是在这种
-状态下如实记录的，不是没实现。
+`notice`/`exam`/`pan` 走别的域名（`notice.chaoxing.com`、`mooc1-api`、
+`pan-yz.cldisk.com`），不经过 stucoursemiddle，不受 9010 影响。
 
 ## submit：全题型
 
@@ -161,9 +167,9 @@ payload 字段一律从作答页 `submitForm` 的 `name=` 控件现场读，不�
 
 ```console
 $ xxsubmit answer 面向对象程序设计 1 --answerer tests/answerer.example.json --cache
-✓ [1] qid=406392012 (简答题) 第1题 //每道小题都是上传如下材料…
+✓ [1] qid=<qid> (简答题) 第1题 //每道小题都是上传如下材料…
       → <p>mock 答案一：先建场景再挂脚本</p>   [mock-local]
-✗ [2] qid=406392013 (简答题) 第2题
+✗ [2] qid=<qid> (简答题) 第2题
       → 题库没查到
 
 2/5 道题在题库里查到答案
@@ -186,8 +192,8 @@ $ xxsubmit answer 面向对象程序设计 1 --answerer tests/answerer.example.j
 
 ```bash
 xxsubmit sign --active-id 1234567 --lat 23.05 --lon 113.39 --address "教学楼A" \
-              --course-id 265878699 --class-id 151403915
-xxsubmit sign --enc 0123456789abcdef0123456789abcdef --name 卢家衡
+              --course-id <courseId> --class-id <classId>
+xxsubmit sign --enc 0123456789abcdef0123456789abcdef --name 张三
 ```
 
 `--active-id` 是签到活动 id（App 里「活动」详情或抓包里的 `activeId`）；`--enc` 是
@@ -221,44 +227,40 @@ HTTP 500
 ### 1. 简答题 dry-run
 
 ```console
-$ xxsubmit submit 面向对象程序设计 1 --answer-json '{"406392012": {"type": 4, "answer": "<p>答案1</p>"}}' --dry-run
+$ xxsubmit submit 面向对象程序设计 1 --answer-json '{"<qid>": {"type": 4, "answer": "<p>答案1</p>"}}' --dry-run
 · 作业 1：实验7（未交）
-· 题目：406392012(简答题)、406392013(简答题)、406392047(简答题)、406392048(简答题)、406392050(简答题)
+· 题目：<qid1>(简答题)、<qid2>(简答题)、...
 [dry-run] 提交，未发送请求
-POST https://mooc1.chaoxing.com/mooc-ans/work/addStudentWorkNewWeb?_classId=155231850&courseid=266584861&token=e23e36a54d4ff4b94de48c636e189c4d&totalQuestionNum=fa7b891349fa608eae0b751926d519c9&wMicroNodeId=&ua=pc&formType=post&saveStatus=1&version=1
+POST https://mooc1.chaoxing.com/mooc-ans/work/addStudentWorkNewWeb?_classId=<classId>&courseid=<courseId>&token=<token>&totalQuestionNum=<totalQuestionNum>&wMicroNodeId=&ua=pc&formType=post&saveStatus=1&version=1
 
 字段（21 个）：
-  courseId            = 266584861
-  classId             = 155231850
+  courseId            = <courseId>
+  classId             = <classId>
   knowledgeid         = 0
-  cpi                 = 483745811
-  workRelationId      = 57942861
-  workAnswerId        = 56767026
+  cpi                 = <cpi>
+  workRelationId      = <workRelationId>
+  workAnswerId        = <workAnswerId>
   jobid               =
-  standardEnc         = eca88a99ecacc07a8a30a3aef0d9f053
-  enc_work            = e23e36a54d4ff4b94de48c636e189c4d
-  totalQuestionNum    = fa7b891349fa608eae0b751926d519c9
+  standardEnc         = <standardEnc>
+  enc_work            = <enc_work>
+  totalQuestionNum    = <totalQuestionNum>
   pyFlag              =
-  answerwqbid         = 406392012,406392013,406392047,406392048,406392050,
+  answerwqbid         = <qid1>,<qid2>,...
   mooc2               = 1
   randomOptions       = false
   workTimesEnc        =
-  answertype406392012 = 4
-  answer406392012     = <p>答案1</p>
-  answertype406392013 = 4
-  answertype406392047 = 4
-  answertype406392048 = 4
-  answertype406392050 = 4
+  answertype<qid>     = <type>
+  answer<qid>         = <html>
 ```
 
 ### 2. 只读看板
 
 ```console
 $ xxsubmit whoami
-  姓名  卢家衡
-  学校  广东药科大学
-  uid   403399341
-  fid   1880
+  姓名  <姓名>
+  学校  <学校>
+  uid   <uid>
+  fid   <fid>
   学期  2026 第 1 学期
 
 $ xxsubmit notice --limit 3
@@ -271,7 +273,7 @@ $ xxsubmit notice --limit 3
 $ xxsubmit materials 三维建模技术
 类型  名称                    data_id
 ----  ----------------------  ----------
-ppt   2NURBS建模_new.ppt      1069877021
+ppt   <文件名>.ppt            <data_id>
 wmv   叉子_2021-04-07.wmv     326687447
 url   Maya2020安装及破解方法  1150254111
 
