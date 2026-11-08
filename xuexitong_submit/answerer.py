@@ -21,7 +21,11 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import os
 import re
+import tempfile
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -485,26 +489,52 @@ class Answerer:
         if self.use_cache and self.cache_path.exists():
             try:
                 self._cache = json.loads(self.cache_path.read_text(encoding="utf-8"))
+                if not isinstance(self._cache, dict):
+                    raise ValueError("缓存顶层必须是对象")
             except (ValueError, OSError) as exc:
                 LOG.warn(f"题库缓存读不出来，忽略：{exc}")
                 self._cache = {}
 
     @staticmethod
     def cache_key(question: Question) -> str:
-        return re.sub(r"\s+", " ", question.stem_text).strip()
+        def normalize(text):
+            return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", str(text))).strip()
+
+        def identity(q):
+            return {"type": str(q.answer_type), "stem": normalize(q.stem_text),
+                    "options": [[normalize(letter), normalize(text)]
+                                for letter, text in q.options],
+                    "children": [{"id": child.qid, **identity(child)}
+                                 for child in getattr(q, "children", [])]}
+
+        raw = json.dumps(identity(question), ensure_ascii=False,
+                         separators=(",", ":"), sort_keys=True)
+        return "v2:sha256:" + hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     def _save_cache(self) -> None:
         if not self.use_cache:
             return
         self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-        self.cache_path.write_text(json.dumps(self._cache, ensure_ascii=False, indent=1),
-                                   encoding="utf-8")
+        temp_name = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=self.cache_path.parent,
+                    prefix=self.cache_path.name + ".", suffix=".tmp", delete=False) as out:
+                temp_name = out.name
+                json.dump(self._cache, out, ensure_ascii=False, indent=1)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(temp_name, self.cache_path)
+        finally:
+            if temp_name and os.path.exists(temp_name):
+                os.unlink(temp_name)
 
     def query(self, question: Question) -> tuple[str, str] | None:
         key = self.cache_key(question)
         if self.use_cache and key in self._cache:
             hit = self._cache[key]
-            return hit.get("answer", ""), f"缓存({hit.get('source', '?')})"
+            if isinstance(hit, dict) and isinstance(hit.get("answer"), str) and hit["answer"]:
+                return hit["answer"], f"缓存({hit.get('source', '?')})"
         for entry in self.entries:
             try:
                 answer = self._ask(entry, question)
@@ -568,12 +598,20 @@ def load_answerers(path: str, use_cache: bool = False) -> Answerer:
 
 def cmd_answer(args) -> int:
     """对一份作业的每道题查题库，只打印，不提交。"""
-    from .nav import open_page, resolve_course, session_for
+    from .nav import resolve_work, session_for
+    from .pages import parse_dowork
     from .render import emit_json
 
     sess = session_for(args)
-    course = resolve_course(sess, args.course)
-    page = open_page(sess, course, args.index)
+    _, item = resolve_work(
+        sess, getattr(args, "course", "") or "",
+        course_id=getattr(args, "course_id", ""),
+        class_id=getattr(args, "class_id", ""),
+        work_id=getattr(args, "work_id", ""),
+        title=getattr(args, "title", ""),
+        index=getattr(args, "index", None))
+    url, html = sess.open_work(item["url"])
+    page = parse_dowork(html, url)
     answerer = load_answerers(args.answerer, use_cache=args.cache)
     rows = []
     for question in page.questions:

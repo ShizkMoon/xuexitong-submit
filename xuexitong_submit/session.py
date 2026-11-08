@@ -13,6 +13,9 @@ from urllib.parse import urljoin
 
 import requests
 
+from .errors import (AntiSpiderRequired, LoginRequired, RequestUncertain,
+                     URL_ANTISPIDER_HINT, WorkNotEditable)
+
 
 def _import_client_module():
     """导入 xuexitong_mcp.client；失败时给出可执行的修复提示。"""
@@ -43,7 +46,6 @@ ms_to_date = _client_mod.ms_to_date
 sanitize_filename = _client_mod.sanitize_filename
 
 # 反爬验证页（9010）的公共入口，只用于提示，不做自动打码
-URL_ANTISPIDER_HINT = "https://i.chaoxing.com"
 URL_STUMIDDLE = "https://mooc1.chaoxing.com/visit/stucoursemiddle"
 
 DEFAULT_TIMEOUT = 30.0
@@ -54,17 +56,6 @@ ANTISPIDER_BACKOFF = 4.0   # 9010 拦截后的退避基数（突发限流几秒�
 # 连续打它会触发限流 → 课程级最小间隔 + workEnc 会话内缓存。
 STUMIDDLE_MIN_INTERVAL = 4.0   # 同一课程页两次请求的最小间隔（秒）
 STUMIDDLE_BATCH_PAUSE = 3.0    # 批量扫描时课与课之间的额外间隔
-
-
-class AntiSpiderRequired(RuntimeError):
-    """命中 9010 反爬拦截：必须人工在浏览器过验证码，程序不代过。"""
-
-    def __init__(self, detail: str = ""):
-        msg = (f"触发学习通反爬验证（9010）。请用浏览器打开 {URL_ANTISPIDER_HINT} "
-               f"登录并手动完成图片验证码，然后重试。")
-        if detail:
-            msg += f"\n详情：{detail}"
-        super().__init__(msg)
 
 
 class WorkEncCache:
@@ -93,14 +84,6 @@ class WorkEncCache:
         return vals
 
 
-class LoginRequired(RuntimeError):
-    """cookie 失效且自动重登录失败。"""
-
-
-class WorkNotEditable(RuntimeError):
-    """作业已截止/已提交，作答页只读。"""
-
-
 def looks_like_antispider(resp: requests.Response) -> bool:
     """响应是否被 9010 拦下（重定向到 antispider 页或返回 9010 提示页）。"""
     if "antispider" in (resp.headers.get("Location") or "").lower():
@@ -124,10 +107,29 @@ def pause(low: float | None = None, high: float | None = None) -> None:
                               high if high is not None else hi))
 
 
+def _write_once(client, method: str, url: str, **kw):
+    """Bypass ChaoxingClient's relogin replay and its POST-enabled adapter retry.
+
+    Injected clients must provide a single-attempt transport themselves. The
+    bundled ChaoxingClient is handled explicitly rather than trusting .post().
+    """
+    kw["allow_redirects"] = False
+    if isinstance(client, ChaoxingClient):
+        original = client.session
+        with requests.Session() as transport:
+            for attr in requests.Session.__attrs__:
+                if attr != "adapters":
+                    setattr(transport, attr, getattr(original, attr))
+            # New Session adapters use max_retries=0. Sharing cookies preserves
+            # cookie updates without copying credentials into another file.
+            return transport.request(method, url, **kw)
+    return getattr(client, method.lower())(url, **kw)
+
+
 def request_with_retry(client, method: str, url: str, *, retries: int = 2,
                        antispider_retries: int = 3, backoff: float = 1.0,
                        **kw) -> requests.Response:
-    """统一出口：网络错误/5xx 退避重试，9010 拦截先退避再认定。
+    """安全读取可退避重试；写入的网络错误/5xx 不重放。
 
     9010 分两种：突发限流（隔几秒自己恢复，实测连打课程中间页时常见）和真被
     风控盯上（一直拦，只能人工过验证码）。所以拦截先按 antispider_retries 退避
@@ -135,11 +137,27 @@ def request_with_retry(client, method: str, url: str, *, retries: int = 2,
 
     退避阶梯：4s → 15s → 45s（突发限流通常 10-30 秒自愈，长尾到 2 分钟）。
 
-    走 client.get/post 而不是 client.session，是为了复用它的「登录态失效自动
-    重登录一次」；重试只覆盖网络层与 5xx，业务层 4xx 原样返回给调用方判断。
+    读取复用 client 的自动重登录；写入绕过已知客户端的隐式重试和自动跳转。
+    无幂等键或服务端事务凭据，无法据此保证业务上的 exactly-once。
     """
     kw.setdefault("timeout", DEFAULT_TIMEOUT)
-    fn = client.get if method.upper() == "GET" else client.post
+    method = method.upper()
+    safe = method in {"GET", "HEAD", "OPTIONS"}
+    if not safe:
+        try:
+            resp = _write_once(client, method, url, **kw)
+        except requests.RequestException as exc:
+            raise RequestUncertain(
+                f"{method} 请求结果不确定，未自动重试；请先读取服务器状态",
+                method=method, url=url, cause=exc) from exc
+        if resp.status_code >= 500 or 300 <= resp.status_code < 400:
+            raise RequestUncertain(
+                f"{method} 返回 HTTP {resp.status_code}，结果不确定，未自动重试",
+                method=method, url=url, response=resp)
+        if looks_like_antispider(resp):
+            raise AntiSpiderRequired(f"{method} 请求被拦截，未自动重试")
+        return resp
+    fn = getattr(client, method.lower())
     # 9010 退避阶梯：越长越能熬过去
     spider_backoffs = [4.0, 15.0, 45.0]
     last: Exception | None = None
@@ -175,8 +193,11 @@ class XxtSession:
     """ChaoxingClient 的薄包装：登录检查 + 统一请求 + 页面抓取 + 9010 限流管理。"""
 
     def __init__(self, client=None, timeout: float = DEFAULT_TIMEOUT):
-        self.client = client or ChaoxingClient()
+        self.client = client if client is not None else ChaoxingClient(timeout=timeout)
         self.timeout = timeout
+        if hasattr(self.client, "timeout"):
+            # Client-owned readers/login also issue HTTP outside these wrappers.
+            self.client.timeout = timeout
         self._workenc_cache = WorkEncCache()
         self._last_stumiddle = 0.0  # 上次打 stucoursemiddle 的时间戳
 
@@ -192,9 +213,16 @@ class XxtSession:
     # ---------------- 请求 ----------------
 
     def get(self, url: str, **kw) -> requests.Response:
-        return request_with_retry(self.client, "GET", url, **kw)
+        kw.setdefault("timeout", self.timeout)
+        # ChaoxingClient.get inspects resp.text for login markers. For media
+        # this consumes the entire body before iter_content can stream it.
+        transport = (self.client.session
+                     if kw.get("stream") and isinstance(self.client, ChaoxingClient)
+                     else self.client)
+        return request_with_retry(transport, "GET", url, **kw)
 
     def post(self, url: str, data, **kw) -> requests.Response:
+        kw.setdefault("timeout", self.timeout)
         return request_with_retry(self.client, "POST", url, data=data, **kw)
 
     def get_text(self, url: str, *, referer: str | None = None, **kw) -> str:

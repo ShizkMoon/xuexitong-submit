@@ -23,11 +23,108 @@ python xxsubmit.py status
 python -m xuexitong_submit status
 ```
 
+听力转写是可选功能，按需安装；普通命令不会导入 Whisper 或 NumPy：
+
+```bash
+python -m pip install -e ".[audio]"
+```
+
 > 解释器：如果 shell 里的 `python` 是编辑器/工具链自带的 venv（没开
 > system-site-packages），它看不到基础解释器里的 `xuexitong_mcp`。包的
 > `xuexitong_submit/env.py` 在 import 时会把基础解释器的 site-packages 追加进
 > `sys.path` 兜底，所以 venv 里也能跑；`xxsubmit` 命令本身装在基础解释器的
 > Scripts 下。
+
+## 作业命令与稳定选择
+
+旧命令 `hw 课名`、`hw-info 课名 序号`、`submit 课名 序号` 继续可用。新命令统一使用
+`hw list/show/export/submit`，列表包含 `workId`、`courseId`、`classId`，便于脚本保存目标。
+
+```bash
+xxsubmit hw list "英语" --all --json
+xxsubmit hw show --course-id 123 --class-id 456 --work-id 789 --json
+xxsubmit hw show "英语" --title "Unit 4"
+xxsubmit hw export "英语" --all --out homework.json
+xxsubmit hw submit "英语" --work-id 789 --answer-json answers.json --dry-run --json
+```
+
+`probe`、`submit`、`answer`、`audio download` 同样支持 `--work-id`、`--title`、
+`--course-id`、`--class-id`。课名或标题先精确匹配，再按片段匹配；同名多班或同标题多份时，
+命令会报告歧义，要求用 ID 定位。未指定课程时，`--work-id` / `--title` 会扫描全部课程；
+扫描不完整时停止选择，避免误选。
+
+`hw list --json` 返回 `{ok, complete, items, failedCourses}`；旧版 `hw 课名 --json`
+在查询完整时仍返回数组。课程查询失败会明确报告；部分失败返回不完整标记和退出码 1，
+全部失败也返回错误，不会显示“没有未交作业”。`hw export` 使用相同的完整性规则。
+
+CLI 的 `--json` 错误统一返回下面的结构，并保留非零退出码。`probe` 与提交计划默认隐藏
+token/enc 等签名；`probe --save-html` 会保存原始私有页面，仅供本地排错。
+
+```json
+{"ok": false, "error": {"type": "LoginRequired", "message": "登录态失效"}}
+```
+
+## 环境诊断与 PowerShell 补全
+
+```bash
+xxsubmit doctor
+xxsubmit doctor --json
+xxsubmit doctor --online
+```
+
+默认诊断只检查 Python、依赖、FFmpeg、磁盘和模型缓存，不登录。即使缺少会话或音频依赖，
+`--help`、`doctor`、`completion` 也可以启动；只有 `--online` 才检查登录态。可选音频组件
+缺失不影响普通 CLI 的诊断结果。
+
+在 PowerShell 中生成并加载补全脚本：
+
+```powershell
+xxsubmit completion powershell | Set-Content -Encoding UTF8 "$HOME/xxsubmit-completion.ps1"
+. "$HOME/xxsubmit-completion.ps1"
+```
+
+把第二行加入 `$PROFILE` 即可在新终端加载。先执行一次 `courses` 或 `hw list`，补全会从
+本地白名单缓存读取课程名与作业标题；按 Tab 不发网络请求。命令参数以 JSON stdin 传递，
+不会作为 PowerShell 代码执行。
+
+## 听力音频与低内存转写
+
+`probe --json` 递归输出 type 19 组合题的小题、完整题干、选项与音频信息。
+下载命令只通过 GET 获取官方音频，不发送播放或章节进度事件：
+
+```bash
+xxsubmit audio download "英语视听说" --work-id 789 --output-dir ./output/audio
+xxsubmit audio transcribe ./output/audio/manifest.json
+xxsubmit audio transcribe ./output/audio/manifest.json --only 1,3 --threads 2
+xxsubmit audio transcribe ./output/audio/manifest.json --profile accurate
+```
+
+默认 `low-memory` 使用 `base.en`、CPU `int8`、4 线程、1 worker；`accurate` 使用
+`small.en`。FFmpeg 将 16 kHz 单声道 PCM 写入临时文件，模型通过 memmap 读取，逐文件释放。
+缓存以音频 SHA256 与转写设置校验；全部命中时跳过模型加载，`--force` 可强制重跑。
+
+缓存目录按 `--cache-dir`、`XXSUBMIT_CACHE_DIR`、E 盘存在时的 `E:/codex/downloads`、
+系统用户缓存目录依次选择；模型存放在其 `whisper-models` 子目录。
+转写只加载本地模型，缺失时不会自动下载。安装 FFmpeg 并加入 PATH 后，首次使用可显式下载：
+
+```bash
+python -c "from faster_whisper.utils import download_model; download_model('base.en', cache_dir='E:/codex/downloads/whisper-models')"
+xxsubmit audio transcribe ./output/audio/manifest.json --cache-dir E:/codex/downloads
+```
+
+没有 E 盘时，请将示例路径换成自己的缓存目录。`accurate` 需要同样下载 `small.en`，
+也可以用 `--model` 指定本地 CTranslate2 模型目录。
+
+2026-11-09 在同一台 Windows 机器、四段录音上的先前脚本对照：
+
+| 配置 | 峰值驻留内存 | 峰值提交内存 | 耗时 |
+|---|---:|---:|---:|
+| `small.en`、8 线程、整段 PCM | 712 MiB | 3467 MiB | 74.7 s |
+| `base.en`、4 线程、memmap | 468 MiB | 1539 MiB | 27.2 s |
+| 已有转写直接复用 | 19 MiB | 12 MiB | 0.02 s |
+
+这些数据来自迁入正式模块前的脚本测量，涵盖模型、线程和 PCM 策略的共同变化，
+不代表单项优化收益或普遍准确率。正式 CLI 已另行实测一段本地录音的转写与再次命中缓存。
 
 ## 功能矩阵
 
@@ -56,12 +153,14 @@ python -m xuexitong_submit status
 | `download <course>` | 下载资料到 `./downloads/<课名>/` | 已验证 |
 | `pan` | 个人云盘列表 | 已验证 |
 | `upload <file>...` | 上传附件，拿 objectid 与嵌入 HTML | 已验证 |
-| `submit` | 提交/暂存作业（**先 `--dry-run`**） | 简答已验证；客观题字段构造已验证，编码未验证 |
+| `submit` | 提交/暂存作业（**先 `--dry-run`**） | 既有流程已完成客观题与 type 19 听力提交；新可靠性封装通过离线回归 |
+| `audio download/transcribe` | 音频下载、低内存本地转写 | 下载为合成/Mock 测试；转写及缓存完成本地录音 smoke test |
+| `doctor` / `completion powershell` | 环境诊断 / 离线补全 | 离线测试和本机 PowerShell 原生补全通过 |
 | `answer` | 逐题查题库（只看不交） | 模块单测通过；真站待验（需可用题库配置） |
 | `sign` | 签到（位置 / 二维码） | 未验证（本账号无进行中的签到活动） |
 
 通用参数：`-v/--verbose`、`-q/--quiet`、`--timeout`（默认 30 秒）。
-除 `ics`/`download` 外，各命令都支持 `--json`（`ics`/`download` 落盘并打印结果）。
+查询、诊断、提交与音频命令支持 `--json`；`completion` 输出可加载的脚本。
 
 退出码：`0` 成功 / `1` 一般错误（参数、解析、接口拒绝）/ `2` 未登录 /
 `3` 触发 9010 反爬 / `130` Ctrl+C。
@@ -77,7 +176,7 @@ python -m xuexitong_submit status
    扫 36 门课从 36 次 stucoursemiddle 降到每门课 1 次。
 2. **课程级限流**：同一 `XxtSession` 内两次 stucoursemiddle 强制间隔
    `STUMIDDLE_MIN_INTERVAL=4s`，批量扫描天然被摊开。
-3. **退避阶梯**：`request_with_retry` 识别 9010（重定向到 antispider、URL 带
+3. **读取退避阶梯**：`request_with_retry` 识别 9010（重定向到 antispider、URL 带
    antispider、或页面正文同时含「9010」与「验证码」），按 4s → 15s → 45s 退避重试；
    突发限流通常 10-30 秒自愈。
 4. 仍被拦就抛 `AntiSpiderRequired`，退出码 3，并提示去
@@ -106,7 +205,14 @@ payload 字段一律从作答页 `submitForm` 的 `name=` 控件现场读，不�
 | `--temp-save` | 走暂存（`pyFlag=1`），不正式提交 |
 | `--dry-run` | 只打印 URL 和 form 字段，不发请求 |
 
-`--dry-run` 仍会上传 `--attach` 的附件——答案 HTML 里要用到 objectid，没有它拼不出 payload。
+`--dry-run` 不提交答案，也不上传附件；它仍需登录并读取作答页，`--auto` 仍会查询题库。
+计划中的附件列在 `plannedAttachments`，缺答和无效选项列在 `validationIssues`，
+`valid` 表示本次模式能否通过校验。正式提交要求完整有效的答案，暂存允许缺答。
+
+POST 遇到超时、网络错误、5xx、跳转或无法识别的提交响应时，不自动重发。
+CLI 会通过新鲜作业列表和详情只读回查，并返回 `submissionState` 与退出码 1；
+即使回查已确认提交，仍保留不确定响应错误，便于脚本区分。正常提交也附带回查状态及可读成绩。
+单个 HTTP 200 或只读预览页不能证明提交成功。
 
 ### 各题型的答案编码
 
@@ -118,9 +224,16 @@ payload 字段一律从作答页 `submitForm` 的 `name=` 控件现场读，不�
 | 填空 | 2 | 有 `answerEditor{qid}{n}` 就按空位填；没有就把各空按 `<p>` 拼进 `answer{qid}` | **未验证**：同上，无填空题作业可验 |
 | 简答/论述 | 4/6 | HTML 正文 | 已验证（真页 dry-run） |
 | 编程 | 9 | 按简答处理（HTML 正文） | 未验证 |
+| 组合/听力 | 19 | `[{"子题UUID": {"type": 0, "answer": "A"}, ...}]` | 按原生页面编码；完整性和小题类型有离线测试 |
 
-`--answer-json` 的 `"type"` 可以覆盖页面上的 `answertype{qid}`（比如把某题按多选提交），
-覆盖值直接写进 payload，dry-run 里能看到。
+`--answer-json` 的 `"type"` 必须与页面一致。组合题可按父题 qid 提供子题映射：
+
+```json
+{"父题qid": {"answer": {"子题UUID1": "A", "子题UUID2": "B"}}}
+```
+
+编码器将所有小题放入一个对象，再放入外层数组；组合题判断答案使用 JSON 布尔值。
+小题 UUID、选项字母或题型不匹配时会报错。
 
 ## 题库（OCS AnswererWrapper 协议）
 
@@ -160,8 +273,9 @@ payload 字段一律从作答页 `submitForm` 的 `name=` 控件现场读，不�
 
 返回值归一：字符串直接用；数组取非空项按行拼；对象取 `answer`/`answers`/`result`/`data`。
 
-本地缓存 `~/.xxsubmit/answer_cache.json`，key 是归一化后的题干，`--cache` 开启
-（读+写）。缓存命中会标 `缓存(来源)`。
+本地缓存 `~/.xxsubmit/answer_cache.json`，`--cache` 开启读写。v2 key 覆盖归一化题干、
+题型、选项顺序及组合题子题 UUID；选项换序后重新查询，旧版仅题干缓存不再复用。
+缓存原子写入，命中会标 `缓存(来源)`。
 
 `answer` 只看不交：
 
@@ -175,8 +289,8 @@ $ xxsubmit answer 面向对象程序设计 1 --answerer tests/answerer.example.j
 2/5 道题在题库里查到答案
 ```
 
-`submit --auto` 用同一个配置填 `answer{qid}`，查不到的题留空并警告，仍然走
-`--dry-run` / `--temp-save` / 真交三档。
+`submit --auto` 用同一个配置填 `answer{qid}`。查不到的题在 dry-run 中显示缺答，
+可暂存；正式提交会阻止缺答。
 
 ## 签到
 

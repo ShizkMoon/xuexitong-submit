@@ -8,3 +8,14 @@ dist/
 downloads/
 *.pyc
 __pycache__/
+output/
+deployment/
+xxsubmit.cmd
+本机部署说明.md
+config.json
+session_cookies.json
+.env
+*.mp3
+*.wav
+*.f32
+*.part

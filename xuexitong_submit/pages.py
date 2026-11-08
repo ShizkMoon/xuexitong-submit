@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import html as html_mod
 import re
+from html.parser import HTMLParser
 from urllib.parse import urlparse
 
 from .models import DoworkPage, Question, UploadContext
@@ -87,6 +88,57 @@ def _js_var(page_html: str, name: str) -> str:
     return m.group(1) if m else ""
 
 
+class _CurrentOptionsParser(HTMLParser):
+    """读取当前页面分开存放的 num_option 字母和 answer_p 正文。"""
+
+    _VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input",
+             "link", "meta", "param", "source", "track", "wbr"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.stack = []
+        self.captures = []
+        self.letter = ""
+        self.options = []
+
+    def handle_starttag(self, tag, attrs):
+        classes = dict(attrs).get("class", "").split()
+        if tag in ("p", "div", "br"):
+            for _, _, parts in self.captures:
+                parts.append(" ")
+        if tag in self._VOID:
+            return
+        self.stack.append(tag)
+        if tag == "span" and "num_option" in classes:
+            self.captures.append(("letter", len(self.stack), []))
+        elif "answer_p" in classes:
+            self.captures.append(("text", len(self.stack), []))
+
+    def handle_data(self, data):
+        for _, _, parts in self.captures:
+            parts.append(data)
+
+    def handle_endtag(self, tag):
+        if tag not in self.stack:
+            return
+        depth = len(self.stack) - 1 - self.stack[::-1].index(tag)
+        remaining = []
+        for kind, start, parts in self.captures:
+            if start > depth:
+                text = re.sub(r"\s+", " ", "".join(parts)).strip()
+                if kind == "letter":
+                    self.letter = text.strip(".、． ")
+                elif text:
+                    self.options.append((self.letter, text))
+            else:
+                remaining.append((kind, start, parts))
+        self.captures = remaining
+        self.stack = self.stack[:depth]
+        if tag in ("p", "div", "br"):
+            for _, _, parts in self.captures:
+                parts.append(" ")
+
+
 def _options(seg: str) -> list[tuple[str, str]]:
     """题目段里的选项列表：`<ul class="mark_letter"><li>A. <p>文本</p></li>`。
 
@@ -95,7 +147,9 @@ def _options(seg: str) -> list[tuple[str, str]]:
     """
     m = re.search(r'<ul\b[^>]*class="[^"]*mark_letter[^"]*"[^>]*>([\s\S]*?)</ul>', seg)
     if not m:
-        return []
+        parser = _CurrentOptionsParser()
+        parser.feed(seg)
+        return parser.options
     out: list[tuple[str, str]] = []
     for li in re.findall(r"<li\b[^>]*>([\s\S]*?)(?=<li\b|\Z)", m.group(1)):
         text = strip_tags(li).strip()
@@ -104,6 +158,60 @@ def _options(seg: str) -> list[tuple[str, str]]:
         mm = re.match(r"^([A-Z])[.、．]\s*(.*)$", text)
         out.append((mm.group(1), mm.group(2).strip()) if mm else ("", text))
     return out
+
+
+def _class_divs(source: str, class_name: str):
+    """Yield complete div blocks, keeping nested title/option markup intact."""
+    consumed = 0
+    for match in re.finditer(r"<div\b[^>]*>", source, re.I):
+        if match.start() < consumed or class_name not in _attr(match.group(), "class").split():
+            continue
+        depth = 1
+        end = len(source)
+        inner_end = end
+        for closing in re.finditer(r"</?div\b[^>]*>", source[match.end():], re.I):
+            depth += -1 if closing.group().startswith("</") else 1
+            if depth == 0:
+                inner_end = match.end() + closing.start()
+                end = match.end() + closing.end()
+                break
+        consumed = end
+        yield match, source[match.end():inner_end], end
+
+
+def _audio(source: str) -> list[dict]:
+    media = []
+    seen = set()
+    for match in re.finditer(r"<iframe\b[^>]*>", source, re.I):
+        tag = match.group()
+        if "ans-insertaudio-module" not in _attr(tag, "class").split():
+            continue
+        objectid = _attr(tag, "data").lower()
+        if not re.fullmatch(r"[0-9a-f]{32}", objectid) or objectid in seen:
+            continue
+        seen.add(objectid)
+        media.append({"objectid": objectid, "filename": _attr(tag, "filename")})
+    return media
+
+
+def _children(source: str) -> tuple[list[Question], str]:
+    children = []
+    parent_parts = []
+    previous = 0
+    for match, segment, end in _class_divs(source, "reading_answer"):
+        parent_parts.append(source[previous:match.start()])
+        previous = end
+        title = next(_class_divs(segment, "reader_answer_tit"), None)
+        qtype = _attr(match.group(), "qtype")
+        children.append(Question(
+            qid=_attr(match.group(), "itemId"), number=len(children) + 1,
+            type_name=next((name for name, code in ANSWER_TYPE_BY_NAME.items()
+                            if code == qtype), ""),
+            answer_type=qtype, stem_html=title[1].strip() if title else "",
+            options=_options(segment), audio=_audio(segment),
+        ))
+    parent_parts.append(source[previous:])
+    return children, "".join(parent_parts)
 
 
 def _questions(block: str, hidden: dict[str, str]) -> list[Question]:
@@ -121,9 +229,11 @@ def _questions(block: str, hidden: dict[str, str]) -> list[Question]:
         type_name = _attr(tag, "typeName")
         answer_type = (hidden.get(f"answertype{qid}")
                        or ANSWER_TYPE_BY_NAME.get(type_name, ""))
+        children, parent_segment = _children(seg) if answer_type == "19" else ([], seg)
         questions.append(Question(qid=qid, number=i + 1, type_name=type_name,
                                   answer_type=answer_type, stem_html=stem,
-                                  options=_options(seg)))
+                                  options=_options(parent_segment),
+                                  children=children, audio=_audio(parent_segment)))
     return questions
 
 
@@ -175,6 +285,19 @@ def parse_dowork(page_html: str, page_url: str) -> DoworkPage:
     )
 
 
+def describe_question(question: Question) -> dict:
+    """Recursive question data; callers decide how to export page credentials."""
+    return {
+        "qid": question.qid, "number": question.number,
+        "type": question.answer_type, "typeName": question.type_name,
+        "stem": question.stem_text, "stemHtml": question.stem_html,
+        "options": [{"letter": letter, "text": text}
+                    for letter, text in question.options],
+        "audio": [dict(media) for media in question.audio],
+        "children": [describe_question(child) for child in question.children],
+    }
+
+
 def describe(page: DoworkPage) -> dict:
     """probe 子命令的结构化输出。"""
     return {
@@ -198,12 +321,6 @@ def describe(page: DoworkPage) -> dict:
             "userId": page.upload.user_id,
             "uploadtype": page.upload.upload_type,
         },
-        "questions": [
-            {"qid": q.qid, "number": q.number, "type": q.answer_type,
-             "typeName": q.type_name, "stem": q.stem_text[:200],
-             "options": [{"letter": letter, "text": text}
-                         for letter, text in q.options]}
-            for q in page.questions
-        ],
+        "questions": [describe_question(q) for q in page.questions],
     }
 

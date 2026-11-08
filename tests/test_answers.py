@@ -88,6 +88,25 @@ class ParseOptionsTest(unittest.TestCase):
                          [("A", "alpha"), ("B", "beta")])
         self.assertEqual(len(page.question("222").options), 4)
 
+    def test_current_choice_rows_preserve_letters_and_nested_text(self):
+        old = """<ul class="mark_letter colorDeep">
+      <li>A. <p>alpha</p></li>
+      <li>B. <p>beta</p></li>
+    </ul>"""
+        current = """<div class="stem_answer qtDetail">
+      <div class="clearfix answerBg workTextWrap">
+        <span class="choice111 num_option fl">A</span>
+        <div class="fl answer_p"><p>alpha <strong>&amp; omega</strong></p></div>
+      </div>
+      <div class="clearfix answerBg workTextWrap">
+        <span class="choice111 num_option fl">B</span>
+        <div class="fl answer_p"><p>beta</p><p>second line</p></div>
+      </div>
+    </div>"""
+        page = parse_dowork(PAGE_HTML.replace(old, current), PAGE_URL)
+        self.assertEqual(page.question("111").options,
+                         [("A", "alpha & omega"), ("B", "beta second line")])
+
     def test_answer_type_from_hidden(self):
         page = make_page()
         self.assertEqual(page.question("111").answer_type, "0")
@@ -137,6 +156,16 @@ class BuildRequestTest(unittest.TestCase):
         answers = {"111": Answer(qid="111", value="A", type_override="1")}
         _, fields = build_request(page, answers)
         self.assertIn(("answertype111", "1"), fields)
+
+    def test_existing_answer_input_is_sent_once_in_either_order(self):
+        type_input = '<input type="hidden" name="answertype111" value="0">'
+        answer_input = '<input type="hidden" name="answer111" value="">'
+        for controls in (answer_input + type_input, type_input + answer_input):
+            with self.subTest(controls=controls):
+                page = parse_dowork(PAGE_HTML.replace(type_input, controls), PAGE_URL)
+                _, fields = build_request(page, {"111": Answer(qid="111", value="B")})
+                self.assertEqual([value for name, value in fields
+                                  if name == "answer111"], ["B"])
 
     def test_blank_editors_filled(self):
         page = make_page()

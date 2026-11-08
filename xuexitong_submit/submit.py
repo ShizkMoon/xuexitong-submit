@@ -19,8 +19,8 @@ import re
 from pathlib import Path
 
 from .models import Answer, DoworkPage, LOG, Question
-from .session import (AntiSpiderRequired, LoginRequired, pause,
-                      request_with_retry)
+from .errors import AnswerValidationError, SubmissionUncertain, SubmitRejected
+from .session import AntiSpiderRequired, LoginRequired, RequestUncertain, pause
 
 MODE_SUBMIT = "submit"
 MODE_TEMP_SAVE = "temp-save"
@@ -49,10 +49,6 @@ def _is_letters(text: str) -> bool:
         return False
     alpha = [ch for ch in text if ch.isalpha()]
     return len(alpha) == 1 or all(ch.isupper() for ch in alpha)
-
-
-class SubmitRejected(RuntimeError):
-    """服务端接受了请求但拒绝这次提交（status=false）。"""
 
 
 def wrap_text_answer(text: str) -> str:
@@ -87,10 +83,7 @@ def encode_choice(question: Question, raw: str, kind: str = "") -> str:
         letters = sorted({ch.upper() for ch in text if ch.isalpha()})
         if answer_type == "1":
             return "".join(letters)
-        if len(letters) > 1:
-            LOG.warn(f"qid {question.qid} 是单选题，只取第一个字母 {letters[0]}"
-                     f"（收到 {''.join(letters)}）")
-        return letters[0]
+        return "".join(letters)
     for letter, opt_text in question.options:
         if letter and (text == opt_text or (len(text) > 1 and text in opt_text)):
             LOG.debug(f"qid {question.qid}：选项文本「{text}」→ {letter}")
@@ -98,11 +91,59 @@ def encode_choice(question: Question, raw: str, kind: str = "") -> str:
     return text
 
 
-def encode_auto_answer(question: Question, raw: str, kind: str = "") -> str:
+def encode_combined_answer(question: Question, raw) -> str:
+    """Encode type 19's native child-id JSON, never rich-text wrap it."""
+    children = {child.qid: child for child in question.children}
+    if not children:
+        raise ValueError(f"qid {question.qid} 的组合题没有可识别的小题")
+    if isinstance(raw, str):
+        if not raw.strip():
+            raw = {}
+        else:
+            try:
+                raw = json.loads(raw)
+            except ValueError as exc:
+                raise ValueError(f"qid {question.qid} 组合题答案必须是小题映射或原生 JSON") from exc
+    entries = raw if isinstance(raw, list) else [raw]
+    found = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError(f"qid {question.qid} 组合题答案必须是小题对象")
+        for child_id, value in entry.items():
+            child_id = str(child_id)
+            child = children.get(child_id)
+            if child is None:
+                raise ValueError(f"qid {question.qid} 包含未知小题 {child_id}")
+            if child_id in found:
+                raise ValueError(f"qid {question.qid} 重复小题 {child_id}")
+            if isinstance(value, dict):
+                if set(value) - {"type", "answer"} or "answer" not in value:
+                    raise ValueError(f"小题 {child_id} 必须使用 type/answer 字段")
+                supplied_type = value.get("type", child.answer_type)
+                if isinstance(supplied_type, bool) or str(supplied_type) != child.answer_type:
+                    raise ValueError(f"小题 {child_id} 不允许覆盖题型")
+                value = value["answer"]
+            if child.answer_type in CHOICE_TYPES:
+                value = encode_choice(child, "" if value is None else str(value))
+                if child.answer_type == "3" and value in {"true", "false"}:
+                    value = value == "true"
+            elif child.answer_type == "19":
+                value = json.loads(encode_combined_answer(child, value))
+            found[child_id] = {"type": int(child.answer_type), "answer": value}
+    # Native setReadComprehensionAnswer creates ONE answerObj, then pushes it
+    # once into answer. All sibling UUIDs belong in that same object.
+    return json.dumps([{child.qid: found[child.qid] for child in question.children
+                        if child.qid in found}], ensure_ascii=False, separators=(",", ":"))
+
+
+def encode_auto_answer(question: Question, raw, kind: str = "") -> str:
     """题库/JSON 里的答案 → 该题型的 payload 值。客观题走选项编码，其余按正文。"""
-    if (kind or question.answer_type) in CHOICE_TYPES:
-        return encode_choice(question, raw, kind)
-    return wrap_text_answer(raw)
+    answer_type = kind or question.answer_type
+    if answer_type == "19":
+        return encode_combined_answer(question, raw)
+    if answer_type in CHOICE_TYPES:
+        return encode_choice(question, "" if raw is None else str(raw), kind)
+    return wrap_text_answer("" if raw is None else str(raw))
 
 
 def _qid_list(page: DoworkPage) -> str:
@@ -130,6 +171,13 @@ def build_request(page: DoworkPage, answers: dict[str, Answer],
     qids = _qid_list(page)
     fields: list[tuple[str, str]] = []
     placed: set[str] = set()
+
+    def value_of(qid):
+        answer = answers[qid]
+        question = page.question(qid)
+        return (encode_combined_answer(question, answer.value)
+                if question and question.answer_type == "19" else answer.value)
+
     for name, value in page.form_fields:
         if name.startswith("answertype"):
             qid = name[len("answertype"):]
@@ -138,8 +186,9 @@ def build_request(page: DoworkPage, answers: dict[str, Answer],
                 question = page.question(qid)
                 fields.append((name, answer.type_override
                                or (question.answer_type if question else value)))
-                fields.append((f"answer{qid}", answer.value))
-                placed.add(qid)
+                if qid not in placed:
+                    fields.append((f"answer{qid}", value_of(qid)))
+                    placed.add(qid)
                 continue
         elif name.startswith("answerEditor"):
             target = editor_field(page, name)
@@ -159,14 +208,15 @@ def build_request(page: DoworkPage, answers: dict[str, Answer],
             continue
         elif name.startswith("answer"):
             qid = name[len("answer"):]
-            if qid in answers and qid not in placed:
-                fields.append((name, answers[qid].value))
-                placed.add(qid)
+            if qid in answers:
+                if qid not in placed:
+                    fields.append((name, value_of(qid)))
+                    placed.add(qid)
                 continue
         fields.append((name, value))
     for qid, answer in answers.items():
         if qid not in placed:
-            fields.append((f"answer{qid}", answer.value))
+            fields.append((f"answer{qid}", value_of(qid)))
     return url, fields
 
 
@@ -244,7 +294,7 @@ def _fill_blanks(answer: Answer, question: Question, values: dict[int, str],
 def assemble_answers(sess, page: DoworkPage, *, text: str | None = None,
                      text_file: str | None = None, attachments=(),
                      answer_json: str | None = None, choices=(),
-                     blanks=(), answerer=None) -> dict[str, Answer]:
+                     blanks=(), answerer=None, dry_run: bool = False) -> dict[str, Answer]:
     """把 --text/--attach/--answer-json/--choice/--blank/--auto 归一成
     {qid: Answer}。answerer 非空时对没给答案的题查题库。"""
     if text and text_file:
@@ -264,11 +314,13 @@ def assemble_answers(sess, page: DoworkPage, *, text: str | None = None,
                 body = value.get("answer", value.get("text", ""))
                 if value.get("type") not in (None, ""):
                     slot.type_override = str(value["type"])
-                slot.value = encode_auto_answer(question, str(body), slot.type_override)
+                    if slot.type_override != question.answer_type:
+                        raise ValueError(f"qid {qid} 不允许覆盖页面题型")
+                slot.value = encode_auto_answer(question, body, slot.type_override)
                 for path in value.get("attach") or []:
-                    slot.value += _upload_one(sess, page, path).embed_html
+                    _add_attachment(sess, page, slot, path, dry_run)
             else:
-                slot.value = encode_auto_answer(question, str(value))
+                slot.value = encode_auto_answer(question, value)
 
     for qid, raw in _parse_pairs(choices, "--choice"):
         question = page.question(qid)
@@ -295,20 +347,28 @@ def assemble_answers(sess, page: DoworkPage, *, text: str | None = None,
     if text or attachments:
         target = _pick_target(page)
         body = wrap_text_answer(text or "")
+        slot = _slot(answers, target.qid)
         for path in attachments:
-            body += _upload_one(sess, page, path).embed_html
-        _slot(answers, target.qid).value += body
+            _add_attachment(sess, page, slot, path, dry_run)
+        slot.value = body + slot.value
 
     if answerer is not None:
         _fill_from_answerer(answers, page, answerer)
 
-    if not answers:
+    if not answers and not dry_run:
         raise ValueError("没有答案内容：用 --text / --text-file / --attach / "
                          "--answer-json / --choice / --blank / --auto 提供")
     for qid, answer in answers.items():
         if answer.is_empty():
-            LOG.warn(f"qid {qid} 的答案是空的，照原样提交")
+            LOG.warn(f"qid {qid} 的答案是空的")
     return answers
+
+
+def _add_attachment(sess, page, answer, path, dry_run):
+    if dry_run:
+        answer.planned_attachments.append(str(Path(path).expanduser()))
+    else:
+        answer.value += _upload_one(sess, page, path).embed_html
 
 
 def _fill_from_answerer(answers: dict[str, Answer], page: DoworkPage, answerer) -> None:
@@ -344,8 +404,8 @@ def check_submit_allowed(sess, page: DoworkPage) -> int:
     实测正常会话返回 status=3（前端据此走 ready2Submit 正常提交）；
     status=1 是账号异常，status=2 才是要图片验证码。不能把 3 当拦截。
     """
-    resp = request_with_retry(
-        sess.client, "GET", URL_WORK_VALIDATE,
+    resp = sess.get(
+        URL_WORK_VALIDATE,
         params={"courseId": page.course_id, "classId": page.class_id, "cpi": page.cpi},
         headers={"Referer": page.url, "X-Requested-With": "XMLHttpRequest"})
     try:
@@ -361,29 +421,138 @@ def check_submit_allowed(sess, page: DoworkPage) -> int:
     return int(status or 0)
 
 
+def _has_content(value) -> bool:
+    if value is None:
+        return False
+    if isinstance(value, (list, tuple)):
+        return bool(value) and all(_has_content(item) for item in value)
+    if isinstance(value, dict):
+        return bool(value) and all(_has_content(item) for item in value.values())
+    text = str(value).strip()
+    # Uploaded images/attachments may have no visible text.
+    if re.search(r"<(?:img|audio|video|object|iframe)\b|<a\b[^>]*href=", text, re.I):
+        return True
+    return bool(html_mod.unescape(re.sub(r"<[^>]*>", "", text)).replace("\xa0", " ").strip())
+
+
+def _value_issues(question: Question, value, *, allow_incomplete: bool) -> list[str]:
+    label = f"qid {question.qid}"
+    if question.answer_type == "19":
+        try:
+            native = json.loads(encode_combined_answer(question, value))
+        except (ValueError, TypeError) as exc:
+            return [str(exc)]
+        values = {key: item["answer"] for entry in native for key, item in entry.items()}
+        issues = []
+        for child in question.children:
+            if child.qid not in values:
+                if not allow_incomplete:
+                    issues.append(f"小题 {child.qid} 缺少答案")
+            else:
+                issues.extend(_value_issues(child, values[child.qid],
+                                            allow_incomplete=allow_incomplete))
+        return issues
+    if not _has_content(value):
+        return [] if allow_incomplete else [f"{label} 答案为空"]
+    if question.answer_type == "3":
+        if not isinstance(value, bool) and str(value) not in {"true", "false"}:
+            return [f"{label} 判断题答案必须是 true/false"]
+    elif question.answer_type in {"0", "1"}:
+        raw = str(value)
+        if not re.fullmatch(r"[A-Z]+", raw):
+            return [f"{label} 选择题答案必须是选项字母"]
+        if question.answer_type == "0" and len(raw) != 1:
+            return [f"{label} 单选题必须且只能选择一个选项"]
+        allowed = {letter.upper() for letter, _ in question.options if letter}
+        if not allowed:
+            return [f"{label} 无法识别有效选项，不能校验答案"]
+        invalid = sorted(set(raw) - allowed)
+        if invalid:
+            return [f"{label} 包含无效选项 {','.join(invalid)}"]
+    return []
+
+
+def validate_answers(page: DoworkPage, answers: dict[str, Answer], *,
+                     allow_incomplete: bool = False) -> list[str]:
+    """Pure preflight validation; never performs HTTP or uploads."""
+    issues = []
+    for qid, answer in answers.items():
+        if page.question(qid) is None:
+            issues.append(f"未知题目 {qid}")
+        elif answer.qid != qid:
+            issues.append(f"题目 {qid} 的 Answer.qid 不匹配")
+    for question in page.questions:
+        answer = answers.get(question.qid)
+        if answer is None:
+            if not allow_incomplete:
+                issues.append(f"qid {question.qid} 缺少答案")
+            continue
+        if answer.type_override and answer.type_override != question.answer_type:
+            issues.append(f"qid {question.qid} 不允许覆盖页面题型")
+        indexes = [target[1] for name, _ in page.form_fields
+                   if (target := editor_field(page, name)) and target[0] == question.qid]
+        if indexes:
+            for index in indexes:
+                if not _has_content(answer.blanks.get(index)) and not allow_incomplete:
+                    issues.append(f"qid {question.qid} 第 {index} 空缺少答案")
+            if set(answer.blanks) - set(indexes):
+                issues.append(f"qid {question.qid} 包含未知填空位置")
+        elif question.answer_type in CHOICE_TYPES and answer.planned_attachments:
+            issues.append(f"qid {question.qid} 的客观题不支持附件作答")
+            issues.extend(_value_issues(question, answer.value,
+                                        allow_incomplete=allow_incomplete))
+        elif question.answer_type == "19" or not answer.planned_attachments:
+            issues.extend(_value_issues(question, answer.value,
+                                        allow_incomplete=allow_incomplete))
+    return issues
+
+
 def submit_work(sess, page: DoworkPage, answers: dict[str, Answer],
                 mode: str = MODE_SUBMIT, dry_run: bool = False) -> dict:
     """执行提交/暂存；dry_run 只返回构造好的 URL 与字段，不发请求。"""
+    issues = validate_answers(page, answers)
+    blocking = (validate_answers(page, answers, allow_incomplete=True)
+                if mode == MODE_TEMP_SAVE else issues)
+    if not dry_run and blocking:
+        raise AnswerValidationError(blocking)
+    if not dry_run and any(answer.planned_attachments for answer in answers.values()):
+        raise AnswerValidationError(["存在仅计划上传的附件，请重新组装正式提交答案"])
     url, fields = build_request(page, answers, mode)
     plan = {"mode": mode, "dryRun": dry_run, "url": url,
-            "fields": fields, "questions": [q.qid for q in page.questions]}
+            "fields": fields, "questions": [q.qid for q in page.questions],
+            "validationIssues": issues, "valid": not blocking,
+            "plannedAttachments": {qid: answer.planned_attachments
+                                   for qid, answer in answers.items()
+                                   if answer.planned_attachments}}
     if dry_run:
         return plan
     if mode == MODE_SUBMIT:
         check_submit_allowed(sess, page)
         pause()
-    resp = sess.post(url, fields, headers={
-        "Referer": page.url,
-        "Origin": "https://mooc1.chaoxing.com",
-        "X-Requested-With": "XMLHttpRequest",
-    })
+    try:
+        resp = sess.post(url, fields, headers={
+            "Referer": page.url,
+            "Origin": "https://mooc1.chaoxing.com",
+            "X-Requested-With": "XMLHttpRequest",
+        })
+    except RequestUncertain as exc:
+        raise SubmissionUncertain(str(exc), method=exc.method, url=exc.url,
+                                  response=exc.response, cause=exc, plan=plan) from exc
     try:
         payload = resp.json()
     except ValueError:
-        raise SubmitRejected(
-            f"提交接口返回非 JSON（HTTP {resp.status_code}）：{resp.text[:300]}")
+        raise SubmissionUncertain(
+            f"提交接口返回非 JSON（HTTP {resp.status_code}），结果不确定，未自动重试",
+            url=url, response=resp, plan=plan)
     plan["response"] = payload
-    if not payload.get("status"):
+    if not isinstance(payload, dict) or "status" not in payload:
+        raise SubmissionUncertain("提交响应缺少明确状态，结果不确定，未自动重试",
+                                  url=url, response=resp, plan=plan)
+    status = payload["status"]
+    if not isinstance(status, (bool, int)) or status not in (0, 1):
+        raise SubmissionUncertain("提交响应状态格式未知，未自动重试",
+                                  url=url, response=resp, plan=plan)
+    if not status:
         raise SubmitRejected(
             f"提交被拒绝：{payload.get('msg') or payload.get('message') or payload}")
     return plan

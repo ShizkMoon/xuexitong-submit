@@ -44,6 +44,8 @@ class Question:
     answer_type: str     # 题型代码：简答=4 论述=6 单选=0 多选=1 填空=2 判断=3 编程=9
     stem_html: str = ""
     options: list[tuple[str, str]] = field(default_factory=list)  # (字母, 选项文本)
+    children: list[Question] = field(default_factory=list)
+    audio: list[dict] = field(default_factory=list)  # {objectid, filename}
 
     @property
     def is_text_answer(self) -> bool:
@@ -76,9 +78,12 @@ class Answer:
     value: str = ""
     type_override: str = ""            # 覆盖页面 answertype{qid}（--answer-json 的 type）
     blanks: dict[int, str] = field(default_factory=dict)
+    planned_attachments: list[str] = field(default_factory=list)
 
     def is_empty(self) -> bool:
-        return not self.value.strip() and not any(v.strip() for v in self.blanks.values())
+        return (not self.value.strip()
+                and not any(v.strip() for v in self.blanks.values())
+                and not self.planned_attachments)
 
 
 @dataclass
