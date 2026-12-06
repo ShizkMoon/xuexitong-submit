@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "xuexitong-submit"
+version = "0.2.0"
+description = "学习通（超星）作业提交 CLI：复用 xuexitong-cli 的登录会话与凭据"
+readme = "README.md"
+requires-python = ">=3.10"
+# xuexitong-cli 提供 xuexitong_mcp.client（会话/登录/课程/作业列表），
+# 听力转写依赖单独放在 audio extra，普通 CLI 不安装模型运行库。
+dependencies = [
+    "requests>=2.28",
+    "xuexitong-cli>=2.0.0",
+    "websocket-client>=1.0",
+]
+
+[project.optional-dependencies]
+audio = ["faster-whisper>=1.2"]
+
+[project.scripts]
+xxsubmit = "xuexitong_submit.cli:main"
+
+[tool.setuptools]
+packages = ["xuexitong_submit"]

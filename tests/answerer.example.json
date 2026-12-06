@@ -1,0 +1,10 @@
+[
+  {
+    "name": "mock-local",
+    "url": "http://127.0.0.1:8765/lookup",
+    "method": "POST",
+    "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+    "data": {"q": "${title}", "options": "${options}", "type": "${type}"},
+    "handler": "res => res.data.map(r => r.answer).join('')"
+  }
+]

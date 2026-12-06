@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# cx：学习通作业 CLI wrapper（MSYS bash）。
+# 把参数 JSON 化传给 ego-browser 的 node 运行时。
+set -euo pipefail
+CX_MJS="file:///C:/Repos/xuexitong-submit/cx.mjs"
+ARGS_JSON="$(node -e "process.stdout.write(JSON.stringify(process.argv.slice(1)))" -- "$@")"
+exec ego-browser nodejs -e "globalThis.__cxArgs=$ARGS_JSON; await import('$CX_MJS')"
